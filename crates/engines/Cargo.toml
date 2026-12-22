@@ -43,6 +43,7 @@ keyring.workspace = true
 # what guarantees a recording of the user is removed on every path, including
 # a panic.
 tempfile.workspace = true
+unicode-segmentation.workspace = true
 
 [dependencies.whisper-rs]
 version = "0.13"

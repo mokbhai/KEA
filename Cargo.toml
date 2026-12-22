@@ -25,3 +25,5 @@ enigo = "0.2"
 global-hotkey = "0.6"
 cpal = "0.15"
 rodio = "0.19"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1"

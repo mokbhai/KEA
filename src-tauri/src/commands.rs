@@ -1654,14 +1654,19 @@ async fn trigger_tts_run(state: &Arc<AppState>, _app: &AppHandle) -> Result<(), 
         textio.as_ref(),
         &settings,
         &state.read_aloud,
-        |pcm, stop| async move {
+        |mut stream, stop| async move {
             // Escape is held for exactly this window and released by the
             // guard on every way out, including this future being dropped.
             let _escape = stop_with_esc
                 .then(|| ReadAloudEscape::acquire(&play_state))
                 .flatten();
+            // Starts on the first sentence and queues the rest as the voice
+            // makes them.
             tokio::task::spawn_blocking(move || {
-                kea_platform::audio::playback::play_pcm_cancellable(&pcm, &stop)
+                kea_platform::audio::playback::play_pcm_stream_cancellable(
+                    || stream.try_next(),
+                    &stop,
+                )
             })
             .await
             .map_err(|e| format!("playback failed: {e}"))?

@@ -1,16 +1,17 @@
 use kea_core::resolve::SlotResolver;
 use kea_core::store::actions::{ActionRepo, NewAction};
 use kea_core::store::bindings::{Binding, BindingRepo};
-use kea_core::tts::TtsSettings;
-use kea_engines::traits::TtsOpts;
+use kea_core::tts::{speakable_text, TtsSettings};
+use kea_engines::traits::{TtsChunkSink, TtsOpts};
 use kea_engines::EngineRegistry;
+use kea_platform::audio::playback::PcmChunk;
 use kea_platform::audio::AudioIo;
 use kea_platform::textio::TextIo;
 use kea_platform::PcmFrame;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
 use crate::feature::{ActionGuard, CapKind, CapSlot, Command, Feature};
 
@@ -239,16 +240,66 @@ pub async fn run_tts_synthesize_stoppable(
     settings: &TtsSettings,
     control: Option<&ReadAloudControl>,
 ) -> Result<Synthesis, String> {
-    let text = textio
+    let Some(read) = begin_read(engines, bindings, actions, textio, settings, control).await?
+    else {
+        return Ok(Synthesis::Stopped);
+    };
+
+    // From here the ledger row exists. Synthesis owns it only until it hands
+    // the frame back: the caller plays the audio and closes the row.
+    let guard = ActionGuard::new(actions, read.action_id, "tts");
+    let synthesis = synthesize(engines, &read.binding, settings, &read.text);
+    let result = match control {
+        Some(control) => {
+            tokio::select! {
+                r = synthesis => Some(r),
+                () = control.stopped() => None,
+            }
+        }
+        None => Some(synthesis.await),
+    };
+    match result {
+        Some(Ok(frame)) => Ok(Synthesis::Ready(guard.release(), frame)),
+        Some(Err(e)) => Err(guard.fail(e).await),
+        None => {
+            guard.cancel(STOPPED_REASON).await;
+            Ok(Synthesis::Stopped)
+        }
+    }
+}
+
+/// A read that has its text and its voice, and an open ledger row.
+struct BegunRead {
+    text: String,
+    binding: Binding,
+    action_id: i64,
+}
+
+/// The steps every read of the selection starts with: capture it, turn its
+/// Markdown into speakable text, resolve the voice and open the ledger row.
+/// `None` when a stop arrived during capture, before any row existed.
+async fn begin_read(
+    engines: &EngineRegistry,
+    bindings: &BindingRepo,
+    actions: &ActionRepo,
+    textio: &dyn TextIo,
+    settings: &TtsSettings,
+    control: Option<&ReadAloudControl>,
+) -> Result<Option<BegunRead>, String> {
+    let captured = textio
         .capture_selection()
         .await
         .map_err(|e| e.to_string())?;
     // A stop during capture: no row exists yet, so there is nothing to close.
     if control.is_some_and(|c| c.stop_requested()) {
-        return Ok(Synthesis::Stopped);
+        return Ok(None);
     }
-    if text.trim().is_empty() {
+    if captured.trim().is_empty() {
         return Err("no selection".into());
+    }
+    let text = speakable_text(&captured);
+    if text.is_empty() {
+        return Err("the selection has no words to read, only formatting".into());
     }
 
     let resolver = SlotResolver::new(engines, bindings);
@@ -271,34 +322,19 @@ pub async fn run_tts_synthesize_stoppable(
         .await
         .map_err(|e| e.to_string())?;
 
-    // From here the ledger row exists. Synthesis owns it only until it hands
-    // the frame back: the caller plays the audio and closes the row.
-    let guard = ActionGuard::new(actions, action_id, "tts");
-    let synthesis = synthesize(engines, &binding, settings, &text);
-    let result = match control {
-        Some(control) => {
-            tokio::select! {
-                r = synthesis => Some(r),
-                () = control.stopped() => None,
-            }
-        }
-        None => Some(synthesis.await),
-    };
-    match result {
-        Some(Ok(frame)) => Ok(Synthesis::Ready(guard.release(), frame)),
-        Some(Err(e)) => Err(guard.fail(e).await),
-        None => {
-            guard.cancel(STOPPED_REASON).await;
-            Ok(Synthesis::Stopped)
-        }
-    }
+    Ok(Some(BegunRead {
+        text,
+        binding,
+        action_id,
+    }))
 }
 
 /// Synthesize text that did not come from the user's selection.
 ///
 /// The assistant speaks its own answers, so the selection-reading entry points
 /// above cannot serve it: there is no selection, and the text to speak was
-/// produced a moment ago by a language model.
+/// produced a moment ago by a language model — which writes Markdown, so it
+/// is made speakable the same way a selection is.
 ///
 /// `feature_id` is whose `tts` slot to resolve. Passing it rather than
 /// hardcoding `"tts"` is what lets the assistant have its own voice binding —
@@ -311,28 +347,19 @@ pub async fn speak_text_for(
     feature_id: &str,
     text: &str,
 ) -> Result<PcmFrame, String> {
-    if text.trim().is_empty() {
+    let text = speakable_text(text);
+    if text.is_empty() {
         return Err("nothing to speak".into());
     }
     let binding = SlotResolver::new(engines, bindings)
         .require_tts(feature_id)
         .await
         .map_err(|e| e.to_string())?;
-    synthesize(engines, &binding, settings, text).await
+    synthesize(engines, &binding, settings, &text).await
 }
 
-async fn synthesize(
-    engines: &EngineRegistry,
-    binding: &Binding,
-    settings: &TtsSettings,
-    text: &str,
-) -> Result<PcmFrame, String> {
-    let engine_id = &binding.engine_id;
-    let engine = engines
-        .tts(engine_id)
-        .ok_or_else(|| format!("no tts engine '{engine_id}'"))?;
-
-    let tts_opts = TtsOpts {
+fn tts_opts(binding: &Binding, settings: &TtsSettings) -> TtsOpts {
+    TtsOpts {
         model: binding
             .model
             .clone()
@@ -341,10 +368,27 @@ async fn synthesize(
         format: None,
         provider_ref: binding.provider_ref.clone(),
         speed: Some(settings.speed),
-    };
+    }
+}
 
-    let pcm = engine
-        .synthesize(text, tts_opts)
+fn tts_engine(
+    engines: &EngineRegistry,
+    binding: &Binding,
+) -> Result<Arc<dyn kea_engines::traits::TtsEngine>, String> {
+    let engine_id = &binding.engine_id;
+    engines
+        .tts(engine_id)
+        .ok_or_else(|| format!("no tts engine '{engine_id}'"))
+}
+
+async fn synthesize(
+    engines: &EngineRegistry,
+    binding: &Binding,
+    settings: &TtsSettings,
+    text: &str,
+) -> Result<PcmFrame, String> {
+    let pcm = tts_engine(engines, binding)?
+        .synthesize(text, tts_opts(binding, settings))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -354,20 +398,75 @@ async fn synthesize(
     })
 }
 
-/// Synthesizes the current selection, plays it with `play`, and closes the
-/// ledger row that synthesis opened.
+/// The audio of one read, arriving piece by piece while the rest is still
+/// being synthesized. Handed to the player, which starts on the first piece.
+pub struct PcmStream {
+    first: Option<PcmFrame>,
+    rest: mpsc::UnboundedReceiver<PcmFrame>,
+}
+
+impl PcmStream {
+    /// The next piece without waiting, for a player on a blocking thread.
+    pub fn try_next(&mut self) -> PcmChunk {
+        if let Some(frame) = self.first.take() {
+            return PcmChunk::Ready(frame);
+        }
+        match self.rest.try_recv() {
+            Ok(frame) => PcmChunk::Ready(frame),
+            Err(mpsc::error::TryRecvError::Empty) => PcmChunk::Pending,
+            Err(mpsc::error::TryRecvError::Disconnected) => PcmChunk::Done,
+        }
+    }
+
+    /// The next piece, waiting for it; `None` once synthesis has finished.
+    pub async fn next(&mut self) -> Option<PcmFrame> {
+        match self.first.take() {
+            Some(frame) => Some(frame),
+            None => self.rest.recv().await,
+        }
+    }
+
+    /// Every piece joined into one frame, once synthesis has finished. For a
+    /// player that can only take whole audio.
+    pub async fn collect(mut self) -> PcmFrame {
+        let mut all = PcmFrame {
+            samples: Vec::new(),
+            sample_rate_hz: 0,
+        };
+        while let Some(frame) = self.next().await {
+            all.sample_rate_hz = frame.sample_rate_hz;
+            all.samples.extend_from_slice(&frame.samples);
+        }
+        all
+    }
+}
+
+/// Reads the current selection aloud, playing it as it is synthesized, and
+/// closes the ledger row the read opened.
+///
+/// The voice hands audio over a sentence or so at a time
+/// ([`TtsEngine::synthesize_streaming`]) and `play` receives it as a
+/// [`PcmStream`] the moment the first piece exists, so the wait before any
+/// sound is one sentence's synthesis rather than the whole selection's. The
+/// rest is synthesized while the first pieces play.
 ///
 /// Playback is a callback because the two callers reach the speakers by
-/// different routes: this crate hands the frame to [`AudioIo`], while the app
+/// different routes: this crate hands the audio to [`AudioIo`], while the app
 /// plays it on a blocking thread so the capture mutex behind its `AudioIo` is
 /// not held for the length of the audio. The action lifecycle is the same
 /// either way, so it lives here and not at the call sites.
 ///
-/// `play` receives the stop flag to poll and must return soon after it is set.
-/// The run is then closed as cancelled rather than ok, and
-/// [`TtsOutcome::Stopped`] comes back so the caller can reset its UI.
-/// `control` moves to [`ReadAloudPhase::Playing`] just before `play` runs,
-/// which is the window the app holds Escape for.
+/// `play` receives the stop flag to poll and must return soon after it is set;
+/// synthesis of the remaining text stops with it. The run is then closed as
+/// cancelled rather than ok, and [`TtsOutcome::Stopped`] comes back so the
+/// caller can reset its UI. `control` moves to [`ReadAloudPhase::Playing`]
+/// when the first piece arrives, just before `play` runs, which is the window
+/// the app holds Escape for.
+///
+/// A voice that fails part-way still plays what it made, and the run is
+/// recorded as failed.
+///
+/// [`TtsEngine::synthesize_streaming`]: kea_engines::traits::TtsEngine::synthesize_streaming
 pub async fn run_tts_with_player<F, Fut>(
     engines: &EngineRegistry,
     bindings: &BindingRepo,
@@ -378,40 +477,105 @@ pub async fn run_tts_with_player<F, Fut>(
     play: F,
 ) -> Result<TtsOutcome, String>
 where
-    F: FnOnce(PcmFrame, Arc<AtomicBool>) -> Fut,
+    F: FnOnce(PcmStream, Arc<AtomicBool>) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let (action_id, pcm) = match run_tts_synthesize_stoppable(
-        engines,
-        bindings,
-        actions,
-        textio,
-        settings,
-        Some(control),
-    )
-    .await?
-    {
-        Synthesis::Ready(id, pcm) => (id, pcm),
-        Synthesis::Stopped => return Ok(TtsOutcome::Stopped),
+    let Some(read) =
+        begin_read(engines, bindings, actions, textio, settings, Some(control)).await?
+    else {
+        return Ok(TtsOutcome::Stopped);
+    };
+    let guard = ActionGuard::new(actions, read.action_id, "tts");
+    let engine = match tts_engine(engines, &read.binding) {
+        Ok(engine) => engine,
+        Err(e) => return Err(guard.fail(e).await),
     };
 
-    let guard = ActionGuard::new(actions, action_id, "tts");
-    // A stop that landed as synthesis finished must not start any audio.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let stop = control.stop_flag();
+    let sink: TtsChunkSink = Box::new(move |pcm| {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        tx.send(PcmFrame {
+            samples: pcm.samples,
+            sample_rate_hz: pcm.sample_rate_hz,
+        })
+        .is_ok()
+    });
+    let opts = tts_opts(&read.binding, settings);
+    // `None` when a stop ended it. Either way the sink, and with it the
+    // sending half of the channel, is dropped when this finishes, which is
+    // how the player learns there is no more audio coming.
+    let synthesis = async {
+        tokio::select! {
+            r = engine.synthesize_streaming(&read.text, opts, sink) => Some(r.map_err(|e| e.to_string())),
+            () = control.stopped() => None,
+        }
+    };
+    tokio::pin!(synthesis);
+
+    // Nothing plays until the first piece exists.
+    let mut finished: Option<Option<Result<(), String>>> = None;
+    let first = tokio::select! {
+        first = rx.recv() => first,
+        r = &mut synthesis => {
+            finished = Some(r);
+            // Whatever it sent before finishing is still in the channel.
+            rx.recv().await
+        }
+    };
+
+    let Some(first) = first else {
+        let outcome = match finished {
+            Some(outcome) => outcome,
+            None => synthesis.as_mut().await,
+        };
+        return match outcome {
+            None => {
+                guard.cancel(STOPPED_REASON).await;
+                Ok(TtsOutcome::Stopped)
+            }
+            Some(Err(e)) => Err(guard.fail(e).await),
+            Some(Ok(())) if control.stop_requested() => {
+                guard.cancel(STOPPED_REASON).await;
+                Ok(TtsOutcome::Stopped)
+            }
+            Some(Ok(())) => Err(guard.fail("the voice produced no audio").await),
+        };
+    };
+    // A stop that landed as the first piece arrived must not start any audio.
     if control.stop_requested() {
         guard.cancel(STOPPED_REASON).await;
         return Ok(TtsOutcome::Stopped);
     }
+
     control.set_playing();
-    match play(pcm, control.stop_flag()).await {
+    let stream = PcmStream {
+        first: Some(first),
+        rest: rx,
+    };
+    let rest_of_synthesis = async {
+        match finished {
+            Some(outcome) => outcome,
+            None => synthesis.as_mut().await,
+        }
+    };
+    let (synthesized, played) = tokio::join!(rest_of_synthesis, play(stream, control.stop_flag()));
+
+    match played {
         Ok(()) if control.stop_requested() => {
             guard.cancel(STOPPED_REASON).await;
             Ok(TtsOutcome::Stopped)
         }
-        Ok(()) => {
-            guard.succeed().await;
-            Ok(TtsOutcome::Finished)
-        }
         Err(e) => Err(guard.fail(e).await),
+        Ok(()) => match synthesized {
+            Some(Err(e)) => Err(guard.fail(e).await),
+            _ => {
+                guard.succeed().await;
+                Ok(TtsOutcome::Finished)
+            }
+        },
     }
 }
 
@@ -432,7 +596,10 @@ pub async fn run_tts(
         textio,
         settings,
         &control,
-        |pcm, stop| async move { audio.play_until(pcm, stop).await.map_err(|e| e.to_string()) },
+        |stream, stop| async move {
+            let pcm = stream.collect().await;
+            audio.play_until(pcm, stop).await.map_err(|e| e.to_string())
+        },
     )
     .await
     .map(|_| ())
@@ -779,9 +946,12 @@ mod tests {
             &text,
             &settings,
             &control,
-            |pcm, stop| {
+            |stream, stop| {
                 let audio = Arc::clone(&audio);
-                async move { audio.play_until(pcm, stop).await.map_err(|e| e.to_string()) }
+                async move {
+                    let pcm = stream.collect().await;
+                    audio.play_until(pcm, stop).await.map_err(|e| e.to_string())
+                }
             },
         );
         let stopper = async {
@@ -821,7 +991,10 @@ mod tests {
             &text,
             &settings,
             &control,
-            |pcm, stop| async { audio.play_until(pcm, stop).await.map_err(|e| e.to_string()) },
+            |stream, stop| async {
+                let pcm = stream.collect().await;
+                audio.play_until(pcm, stop).await.map_err(|e| e.to_string())
+            },
         );
         let stopper = async {
             // Give the run time to reach the engine, then stop mid-synthesis.
@@ -862,12 +1035,230 @@ mod tests {
             &text,
             &TtsSettings::default(),
             &control,
-            |pcm, _stop| async { audio.play(pcm).await.map_err(|e| e.to_string()) },
+            |stream, _stop| async {
+                let pcm = stream.collect().await;
+                audio.play(pcm).await.map_err(|e| e.to_string())
+            },
         )
         .await
         .unwrap();
 
         assert_eq!(outcome, TtsOutcome::Finished);
         assert_eq!(actions.recent(1).await.unwrap()[0].status, ActionStatus::Ok);
+    }
+
+    // ---- live playback ---------------------------------------------------
+
+    /// A voice that hands over its first sentence, then waits to be released
+    /// before the second, and records what it was asked to say and whether it
+    /// was told to stop.
+    #[derive(Default)]
+    struct SteppedTtsEngine {
+        release: tokio::sync::Notify,
+        heard: Mutex<Option<String>>,
+        stopped_early: AtomicBool,
+        finished: AtomicBool,
+    }
+
+    fn piece(n: usize) -> AudioPcm {
+        AudioPcm {
+            samples: vec![0.1; n],
+            sample_rate_hz: 24_000,
+        }
+    }
+
+    #[async_trait]
+    impl TtsEngine for SteppedTtsEngine {
+        fn id(&self) -> &str {
+            "noop-tts"
+        }
+        fn capabilities(&self) -> EngineCaps {
+            EngineCaps {
+                models: vec!["noop".into()],
+            }
+        }
+        async fn synthesize(&self, _text: &str, _opts: TtsOpts) -> Result<AudioPcm, EngineError> {
+            Ok(piece(10))
+        }
+        async fn synthesize_streaming(
+            &self,
+            text: &str,
+            _opts: TtsOpts,
+            mut on_chunk: kea_engines::traits::TtsChunkSink,
+        ) -> Result<(), EngineError> {
+            *self.heard.lock().unwrap() = Some(text.to_string());
+            if !on_chunk(piece(10)) {
+                self.stopped_early.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            self.release.notified().await;
+            if !on_chunk(piece(20)) {
+                self.stopped_early.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_starts_on_the_first_piece_while_the_rest_is_synthesized() {
+        let engine = Arc::new(SteppedTtsEngine::default());
+        let mut reg = EngineRegistry::default();
+        reg.register_tts(engine.clone());
+        let text = FakeTextIo {
+            selection: "First sentence. Second sentence.".into(),
+        };
+        let (bindings, actions) = test_repos().await;
+        let control = ReadAloudControl::default();
+        let _run = control.try_begin().unwrap();
+        let played = Mutex::new(Vec::new());
+        let settings = TtsSettings::default();
+
+        let run = run_tts_with_player(
+            &reg,
+            &bindings,
+            &actions,
+            &text,
+            &settings,
+            &control,
+            |mut stream, _stop| {
+                let (engine, played) = (engine.clone(), &played);
+                async move {
+                    let first = stream.next().await.expect("a first piece");
+                    // Audio is in hand while the voice is still on sentence two.
+                    assert!(!engine.finished.load(Ordering::SeqCst));
+                    played.lock().unwrap().push(first.samples.len());
+                    engine.release.notify_one();
+                    while let Some(more) = stream.next().await {
+                        played.lock().unwrap().push(more.samples.len());
+                    }
+                    Ok(())
+                }
+            },
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the read finishes")
+            .unwrap();
+
+        assert_eq!(outcome, TtsOutcome::Finished);
+        assert_eq!(
+            *played.lock().unwrap(),
+            vec![10, 20],
+            "every piece, in order"
+        );
+        assert_eq!(actions.recent(1).await.unwrap()[0].status, ActionStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn stopping_mid_read_also_stops_the_voice() {
+        let engine = Arc::new(SteppedTtsEngine::default());
+        let mut reg = EngineRegistry::default();
+        reg.register_tts(engine.clone());
+        let text = FakeTextIo {
+            selection: "First. Second.".into(),
+        };
+        let (bindings, actions) = test_repos().await;
+        let control = ReadAloudControl::default();
+        let _run = control.try_begin().unwrap();
+        let settings = TtsSettings::default();
+
+        let run = run_tts_with_player(
+            &reg,
+            &bindings,
+            &actions,
+            &text,
+            &settings,
+            &control,
+            |mut stream, stop| async move {
+                stream.next().await;
+                while !stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Ok(())
+            },
+        );
+        let stopper = async {
+            wait_for(ReadAloudPhase::Playing, &control).await;
+            assert!(control.request_stop());
+            // The voice is waiting on sentence two; let it try to hand it over.
+            engine.release.notify_one();
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, stopper) })
+                .await
+                .expect("a stop ends the read");
+
+        assert_eq!(outcome.unwrap(), TtsOutcome::Stopped);
+        assert!(
+            !engine.finished.load(Ordering::SeqCst),
+            "no second sentence"
+        );
+        assert_eq!(
+            actions.recent(1).await.unwrap()[0].status,
+            ActionStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn markdown_is_removed_before_the_voice_sees_it() {
+        let engine = Arc::new(SteppedTtsEngine::default());
+        let mut reg = EngineRegistry::default();
+        reg.register_tts(engine.clone());
+        let text = FakeTextIo {
+            selection: "**Where it goes over your head:**\n\n- a [link](https://x.y)".into(),
+        };
+        let (bindings, actions) = test_repos().await;
+        let control = ReadAloudControl::default();
+        let _run = control.try_begin().unwrap();
+        engine.release.notify_one();
+
+        run_tts_with_player(
+            &reg,
+            &bindings,
+            &actions,
+            &text,
+            &TtsSettings::default(),
+            &control,
+            |stream, _stop| async {
+                stream.collect().await;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            engine.heard.lock().unwrap().as_deref(),
+            Some("Where it goes over your head:\na link")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_selection_of_only_formatting_is_refused_without_a_row() {
+        let mut reg = EngineRegistry::default();
+        reg.register_tts(Arc::new(NoopTtsEngine));
+        let text = FakeTextIo {
+            selection: "![](badge.svg)\n\n---".into(),
+        };
+        let (bindings, actions) = test_repos().await;
+        let control = ReadAloudControl::default();
+        let _run = control.try_begin().unwrap();
+
+        let err = run_tts_with_player(
+            &reg,
+            &bindings,
+            &actions,
+            &text,
+            &TtsSettings::default(),
+            &control,
+            |_stream, _stop| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("only formatting"), "{err}");
+        assert!(actions.recent(1).await.unwrap().is_empty());
     }
 }

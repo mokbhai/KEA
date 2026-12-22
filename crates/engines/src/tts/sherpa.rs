@@ -19,7 +19,7 @@ use kea_infer::{
     TtsSynthOpts, MATCHA_VOCODER_FILE, MATCHA_VOCODER_ID,
 };
 
-use crate::traits::{AudioPcm, EngineCaps, EngineError, TtsEngine, TtsOpts};
+use crate::traits::{AudioPcm, EngineCaps, EngineError, TtsChunkSink, TtsEngine, TtsOpts};
 
 pub struct LocalTtsEngine {
     inference: Arc<dyn SherpaTtsInference>,
@@ -103,6 +103,55 @@ impl TtsEngine for LocalTtsEngine {
     }
 
     async fn synthesize(&self, text: &str, opts: TtsOpts) -> Result<AudioPcm, EngineError> {
+        let (kind, paths, synth_opts) = self.request_for(text, &opts)?;
+        let pcm = self
+            .inference
+            .synthesize(text, &paths, kind, synth_opts)
+            .await
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+
+        Ok(AudioPcm {
+            samples: pcm.samples,
+            sample_rate_hz: pcm.sample_rate_hz,
+        })
+    }
+
+    /// sherpa reports each sentence as it finishes, so this hands those on
+    /// rather than cutting the text up itself as the default does: one call,
+    /// one model load, and the voice's own sentence splitting.
+    async fn synthesize_streaming(
+        &self,
+        text: &str,
+        opts: TtsOpts,
+        mut on_chunk: TtsChunkSink,
+    ) -> Result<(), EngineError> {
+        let (kind, paths, synth_opts) = self.request_for(text, &opts)?;
+        self.inference
+            .synthesize_streaming(
+                text,
+                &paths,
+                kind,
+                synth_opts,
+                Box::new(move |pcm| {
+                    on_chunk(AudioPcm {
+                        samples: pcm.samples,
+                        sample_rate_hz: pcm.sample_rate_hz,
+                    })
+                }),
+            )
+            .await
+            .map_err(|e| EngineError::Other(e.to_string()))
+    }
+}
+
+impl LocalTtsEngine {
+    /// Everything one synthesis needs, resolved from the request: the voice
+    /// bundle, its family, where its files are and the per-call options.
+    fn request_for(
+        &self,
+        text: &str,
+        opts: &TtsOpts,
+    ) -> Result<(OnnxModelKind, TtsModelPaths, TtsSynthOpts), EngineError> {
         if text.trim().is_empty() {
             return Err(EngineError::Config("empty text".into()));
         }
@@ -136,16 +185,7 @@ impl TtsEngine for LocalTtsEngine {
         };
 
         let paths = self.paths_for(model_id, kind)?;
-        let pcm = self
-            .inference
-            .synthesize(text, &paths, kind, synth_opts)
-            .await
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-
-        Ok(AudioPcm {
-            samples: pcm.samples,
-            sample_rate_hz: pcm.sample_rate_hz,
-        })
+        Ok((kind, paths, synth_opts))
     }
 }
 

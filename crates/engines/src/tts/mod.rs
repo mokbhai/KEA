@@ -1,10 +1,12 @@
 pub mod audio;
+pub mod chunks;
 pub mod openai;
 pub mod sherpa;
 #[cfg(feature = "tts-system")]
 pub mod system;
 
 pub use audio::bytes_to_pcm_wav;
+pub use chunks::speech_chunks;
 pub use openai::OpenAiTtsEngine;
 pub use sherpa::LocalTtsEngine;
 

@@ -85,6 +85,96 @@ pub fn play_pcm_cancellable(
     Ok(())
 }
 
+/// What the next piece of a streamed read is, when the player asks.
+#[derive(Debug)]
+pub enum PcmChunk {
+    /// More audio to queue behind what is playing.
+    Ready(PcmFrame),
+    /// None yet; the voice is still making it.
+    Pending,
+    /// The voice is finished: play out what is queued and return.
+    Done,
+}
+
+/// Play audio that is still being synthesized, starting with the first piece.
+///
+/// rodio's `Sink` is a queue, which is what makes this simple: each piece is
+/// appended behind the one playing and the sink moves between them with no
+/// gap of its own. `next` is polled between checks of `cancel`, so neither a
+/// slow voice nor a long queue delays a stop.
+///
+/// The device is opened only when the first piece arrives, so a read stopped
+/// or failed before any audio never touches the output. A voice slower than
+/// real time leaves a pause between pieces rather than an error.
+#[cfg(target_os = "macos")]
+pub fn play_pcm_stream_cancellable(
+    mut next: impl FnMut() -> PcmChunk,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), AudioIoError> {
+    use rodio::{buffer::SamplesBuffer, OutputStream, Sink};
+    use std::sync::atomic::Ordering;
+
+    let mut output: Option<(OutputStream, Sink)> = None;
+    let mut finished = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            if let Some((_, sink)) = &output {
+                sink.stop();
+            }
+            return Ok(());
+        }
+        // Take every piece that is ready before sleeping, so a burst of short
+        // sentences is queued at once.
+        while !finished {
+            match next() {
+                PcmChunk::Ready(pcm) => {
+                    // A voice can hand over an empty piece (a pause, a
+                    // dropped sentence); there is nothing to queue.
+                    let Ok(samples) = pcm_samples_for_playback(&pcm) else {
+                        continue;
+                    };
+                    if output.is_none() {
+                        let (stream, handle) = OutputStream::try_default().map_err(|e| {
+                            AudioIoError::Other(format!("audio output unavailable: {e}"))
+                        })?;
+                        let sink = Sink::try_new(&handle).map_err(|e| {
+                            AudioIoError::Other(format!("audio sink unavailable: {e}"))
+                        })?;
+                        output = Some((stream, sink));
+                    }
+                    if let Some((_, sink)) = &output {
+                        sink.append(SamplesBuffer::new(1, pcm.sample_rate_hz, samples));
+                    }
+                }
+                PcmChunk::Pending => break,
+                PcmChunk::Done => finished = true,
+            }
+        }
+        let drained = output.as_ref().is_none_or(|(_, sink)| sink.empty());
+        if finished && drained {
+            return Ok(());
+        }
+        std::thread::sleep(STREAM_POLL);
+    }
+}
+
+/// How often a streamed read checks for a new piece and for a stop. Shorter
+/// than [`CANCEL_POLL`] because a late check here is a gap in the audio
+/// when the queue has run dry.
+#[cfg(target_os = "macos")]
+const STREAM_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+#[cfg(not(target_os = "macos"))]
+pub fn play_pcm_stream_cancellable(
+    next: impl FnMut() -> PcmChunk,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), AudioIoError> {
+    let _ = (next, cancel);
+    Err(AudioIoError::Other(
+        "playback not supported on this platform".into(),
+    ))
+}
+
 /// How often a playing sink is checked for a stop request.
 ///
 /// 50 ms is the same cadence the mic level poll runs at. It is finer than one

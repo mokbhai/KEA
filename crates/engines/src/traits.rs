@@ -400,11 +400,39 @@ pub struct TtsOpts {
     pub speed: Option<f32>,
 }
 
+/// Receives audio as a voice makes it, piece by piece in order. Returning
+/// `false` asks the voice to stop making more: the listener has stopped the
+/// read, or there is nobody left to play it to.
+pub type TtsChunkSink = Box<dyn FnMut(AudioPcm) -> bool + Send>;
+
 #[async_trait]
 pub trait TtsEngine: Send + Sync {
     fn id(&self) -> &str;
     fn capabilities(&self) -> EngineCaps;
     async fn synthesize(&self, text: &str, opts: TtsOpts) -> Result<AudioPcm, EngineError>;
+
+    /// Synthesize `text`, handing audio to `on_chunk` as it is made, so
+    /// playback can start before the whole text has been rendered.
+    ///
+    /// The default cuts the text into sentence-sized pieces
+    /// ([`crate::tts::speech_chunks`]) and synthesizes them in turn, which
+    /// gives any voice that only renders whole requests a live start. A voice
+    /// that can report progress itself overrides this. Returns once the last
+    /// piece has been handed over or `on_chunk` has asked to stop.
+    async fn synthesize_streaming(
+        &self,
+        text: &str,
+        opts: TtsOpts,
+        mut on_chunk: TtsChunkSink,
+    ) -> Result<(), EngineError> {
+        for piece in crate::tts::speech_chunks(text) {
+            let pcm = self.synthesize(&piece, opts.clone()).await?;
+            if !on_chunk(pcm) {
+                break;
+            }
+        }
+        Ok(())
+    }
 
     /// The voice names this engine can speak with for `model`, when it can
     /// list them.
@@ -445,6 +473,48 @@ mod tts_types_tests {
                 sample_rate_hz: 24_000,
             })
         }
+    }
+
+    /// The default streaming cuts the text at sentences, asks the voice for
+    /// each piece in turn and stops asking once the sink says stop.
+    #[tokio::test]
+    async fn default_streaming_synthesizes_piece_by_piece_and_stops_on_request() {
+        let text =
+            "This first sentence is long enough to be its own piece. Then a second. And a third.";
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&asked);
+        let stop_after_one: TtsChunkSink = Box::new(move |_pcm| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        EchoTts
+            .synthesize_streaming(text, TtsOpts::default(), stop_after_one)
+            .await
+            .unwrap();
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no piece after a stop"
+        );
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        EchoTts
+            .synthesize_streaming(
+                text,
+                TtsOpts::default(),
+                Box::new(move |pcm| {
+                    record.lock().unwrap().push(pcm.samples.len());
+                    true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "a short first piece, then the rest"
+        );
     }
 
     #[tokio::test]

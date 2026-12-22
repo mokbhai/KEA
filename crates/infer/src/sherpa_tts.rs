@@ -68,7 +68,29 @@ pub trait SherpaTtsInference: Send + Sync {
         kind: OnnxModelKind,
         opts: TtsSynthOpts,
     ) -> Result<AudioPcm, InferError>;
+
+    /// [`synthesize`](Self::synthesize), handing audio to `on_chunk` a
+    /// sentence at a time as it is made instead of all at the end. Returning
+    /// `false` from `on_chunk` stops synthesis before the next sentence.
+    ///
+    /// The default renders everything and hands it over once, for
+    /// implementations (test fakes) with no progress to report.
+    async fn synthesize_streaming(
+        &self,
+        text: &str,
+        paths: &TtsModelPaths,
+        kind: OnnxModelKind,
+        opts: TtsSynthOpts,
+        mut on_chunk: PcmChunkSink,
+    ) -> Result<(), InferError> {
+        let pcm = self.synthesize(text, paths, kind, opts).await?;
+        on_chunk(pcm);
+        Ok(())
+    }
 }
+
+/// Receives synthesized audio piece by piece; `false` means stop.
+pub type PcmChunkSink = Box<dyn FnMut(AudioPcm) -> bool + Send>;
 
 /// The files one unpacked voice bundle contributes to a sherpa model config.
 ///
@@ -308,13 +330,42 @@ pub fn find_tts_bundle(
     }
 }
 
+/// Local voices through sherpa-onnx, keeping the last voice loaded.
+///
+/// Loading a bundle reads and initialises a 60–300 MB ONNX model, which is a
+/// noticeable part of the wait before a read starts. The loaded voice is kept
+/// for [`IDLE_UNLOAD`] after its last use, so reading several selections in a
+/// row pays for it once, and is then dropped so an idle app does not hold the
+/// memory. Only one voice is kept: switching voices replaces it.
 #[cfg(feature = "sherpa")]
-pub struct SherpaOnnxTtsInference;
+pub struct SherpaOnnxTtsInference {
+    loaded: std::sync::Arc<std::sync::Mutex<Option<LoadedVoice>>>,
+}
+
+#[cfg(feature = "sherpa")]
+struct LoadedVoice {
+    paths: TtsModelPaths,
+    kind: OnnxModelKind,
+    /// Locked for the length of a generation: one model object is not used
+    /// from two threads at once (a read aloud and a spoken assistant answer
+    /// can overlap).
+    tts: std::sync::Arc<std::sync::Mutex<sherpa_onnx::OfflineTts>>,
+    last_used: std::time::Instant,
+    /// Distinguishes this load from a later one, so the unload timer started
+    /// for it does not drop its replacement.
+    generation: u64,
+}
+
+/// How long a loaded voice is kept after its last use.
+#[cfg(feature = "sherpa")]
+const IDLE_UNLOAD: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[cfg(feature = "sherpa")]
 impl SherpaOnnxTtsInference {
     pub fn new() -> Self {
-        Self
+        Self {
+            loaded: Default::default(),
+        }
     }
 }
 
@@ -323,6 +374,69 @@ impl Default for SherpaOnnxTtsInference {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The loaded voice for `paths`, loading it (and starting its unload timer)
+/// when it is not the one already held. Runs on a blocking thread.
+#[cfg(feature = "sherpa")]
+fn voice_for(
+    loaded: &std::sync::Arc<std::sync::Mutex<Option<LoadedVoice>>>,
+    paths: &TtsModelPaths,
+    kind: OnnxModelKind,
+) -> Result<std::sync::Arc<std::sync::Mutex<sherpa_onnx::OfflineTts>>, InferError> {
+    use sherpa_onnx::{OfflineTts, OfflineTtsConfig};
+    use std::sync::{Arc, Mutex};
+
+    let mut slot = loaded.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(voice) = slot.as_mut() {
+        if voice.paths == *paths && voice.kind == kind {
+            voice.last_used = std::time::Instant::now();
+            return Ok(Arc::clone(&voice.tts));
+        }
+    }
+
+    let bundle = find_tts_bundle(paths, kind)?;
+    let config = OfflineTtsConfig {
+        model: model_config_for(&bundle, kind)?,
+        // One sentence per batch. The default, 0, renders the whole text as a
+        // single batch, so the progress callback fires once, at the very end,
+        // and nothing can play early.
+        max_num_sentences: 1,
+        ..Default::default()
+    };
+    let tts = OfflineTts::create(&config)
+        .ok_or_else(|| InferError::Other("failed to create sherpa OfflineTts".into()))?;
+    let tts = Arc::new(Mutex::new(tts));
+    let generation = slot.as_ref().map_or(0, |v| v.generation + 1);
+    *slot = Some(LoadedVoice {
+        paths: paths.clone(),
+        kind,
+        tts: Arc::clone(&tts),
+        last_used: std::time::Instant::now(),
+        generation,
+    });
+    drop(slot);
+
+    // A plain thread rather than a tokio task: this runs on the blocking
+    // pool, and the timer must outlive whatever runtime called it.
+    let loaded = Arc::clone(loaded);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(IDLE_UNLOAD / 6);
+        let mut slot = loaded.lock().unwrap_or_else(|p| p.into_inner());
+        match slot.as_ref() {
+            Some(voice) if voice.generation == generation => {
+                if voice.last_used.elapsed() >= IDLE_UNLOAD {
+                    *slot = None;
+                    tracing::debug!("unloaded idle local voice");
+                    return;
+                }
+            }
+            // Replaced or already dropped: this timer has nothing to watch.
+            _ => return,
+        }
+    });
+
+    Ok(tts)
 }
 
 /// Fills the one arm of `OfflineTtsModelConfig` this bundle belongs in.
@@ -418,37 +532,82 @@ impl SherpaTtsInference for SherpaOnnxTtsInference {
         kind: OnnxModelKind,
         opts: TtsSynthOpts,
     ) -> Result<AudioPcm, InferError> {
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(AudioPcm {
+            samples: Vec::new(),
+            sample_rate_hz: 0,
+        }));
+        let sink = std::sync::Arc::clone(&collected);
+        self.synthesize_streaming(
+            text,
+            paths,
+            kind,
+            opts,
+            Box::new(move |pcm| {
+                let mut all = sink.lock().unwrap_or_else(|p| p.into_inner());
+                all.sample_rate_hz = pcm.sample_rate_hz;
+                all.samples.extend_from_slice(&pcm.samples);
+                true
+            }),
+        )
+        .await?;
+        let pcm = std::mem::replace(
+            &mut *collected.lock().unwrap_or_else(|p| p.into_inner()),
+            AudioPcm {
+                samples: Vec::new(),
+                sample_rate_hz: 0,
+            },
+        );
+        if pcm.samples.is_empty() {
+            return Err(InferError::Other("sherpa TTS returned no audio".into()));
+        }
+        Ok(pcm)
+    }
+
+    async fn synthesize_streaming(
+        &self,
+        text: &str,
+        paths: &TtsModelPaths,
+        kind: OnnxModelKind,
+        opts: TtsSynthOpts,
+        mut on_chunk: PcmChunkSink,
+    ) -> Result<(), InferError> {
         let paths = paths.clone();
         let text = text.to_string();
+        let loaded = std::sync::Arc::clone(&self.loaded);
 
         tokio::task::spawn_blocking(move || {
-            use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig};
+            use sherpa_onnx::GenerationConfig;
 
-            let bundle = find_tts_bundle(&paths, kind)?;
-            let config = OfflineTtsConfig {
-                model: model_config_for(&bundle, kind)?,
-                ..Default::default()
+            let tts = voice_for(&loaded, &paths, kind)?;
+            let tts = tts.lock().unwrap_or_else(|p| p.into_inner());
+            let sample_rate_hz = tts.sample_rate() as u32;
+
+            // sherpa calls this once per batch (one sentence, see
+            // `max_num_sentences`) with that batch's samples only.
+            let callback = move |samples: &[f32], _progress: f32| -> bool {
+                if samples.is_empty() {
+                    return true;
+                }
+                on_chunk(AudioPcm {
+                    samples: samples.to_vec(),
+                    sample_rate_hz,
+                })
             };
 
-            let tts = OfflineTts::create(&config)
-                .ok_or_else(|| InferError::Other("failed to create sherpa OfflineTts".into()))?;
-
-            let audio = tts
-                .generate_with_config(
-                    &text,
-                    &GenerationConfig {
-                        speed: opts.speed,
-                        sid: opts.sid,
-                        ..Default::default()
-                    },
-                    None::<fn(&[f32], f32) -> bool>,
-                )
-                .ok_or_else(|| InferError::Other("sherpa TTS returned no audio".into()))?;
-
-            Ok(AudioPcm {
-                samples: audio.samples().to_vec(),
-                sample_rate_hz: audio.sample_rate() as u32,
-            })
+            // The returned audio repeats what the callback already handed
+            // over; only its absence (a failed generation) matters here. A
+            // generation stopped by the callback still returns what it made.
+            tts.generate_with_config(
+                &text,
+                &GenerationConfig {
+                    speed: opts.speed,
+                    sid: opts.sid,
+                    ..Default::default()
+                },
+                Some(callback),
+            )
+            .ok_or_else(|| InferError::Other("sherpa TTS returned no audio".into()))?;
+            Ok(())
         })
         .await
         .map_err(|e| InferError::Other(format!("sherpa tts task join failed: {e}")))?

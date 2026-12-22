@@ -28,7 +28,7 @@ pub use sherpa_stt::{plan_hotwords, HotwordPlan, SherpaSttInference, SttHotwords
 
 #[cfg(feature = "sherpa")]
 pub use sherpa_stt::{find_stt_model_files, SttModelFiles};
-pub use sherpa_tts::{find_tts_bundle, SherpaTtsInference, TtsBundle, TtsModelPaths};
+pub use sherpa_tts::{find_tts_bundle, PcmChunkSink, SherpaTtsInference, TtsBundle, TtsModelPaths};
 pub use storage::ModelStorage;
 pub use types::{
     clamp_tts_speed, group_tokens_into_segments, join_segment_text, AudioPcm, StreamingCfg,
