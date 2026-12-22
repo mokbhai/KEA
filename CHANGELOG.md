@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and the project follows Semantic Versioning.
 
+## [0.5.10] - 2026-12-22
+
+### Changed
+
+- Read aloud starts speaking after the first sentence instead of after the whole selection. The rest is made while the first sentences play. Local voices hand over each sentence as they finish it; the macOS and OpenAI voices are asked for a few sentences at a time.
+- Read aloud and the assistant's spoken answers no longer read Markdown symbols. Bold, headings, bullets, links, quotes and table bars are dropped and only the words are spoken; a link reads as its text, not its address.
+- The local voice stays loaded for three minutes after a read, so reading several selections in a row does not reload it each time.
+
 ## [0.5.9] - 2026-11-13
 
 0.5.8 was a beta, so this release also carries its changes.
