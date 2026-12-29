@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and the project follows Semantic Versioning.
 
+## [0.5.11] - 2026-12-29
+
+### Fixed
+
+- KEA no longer quits unexpectedly while a rewrite is in progress or when a meeting reports an error. The on-screen overlay was being moved from a background thread, which macOS stops the app for.
+- Meeting transcripts no longer turn into unrelated text after the first half-minute when you use a Bluetooth headset. When a call app switched the headset to its hands-free mode, its microphone changed sample rate and KEA kept reading the audio at the old rate. KEA now follows the rate the microphone actually delivers.
+- Parakeet TDT v2 and v3, Kokoro multi-language v1.1, Matcha LJSpeech and the speaker model used for meeting voices download again. Their publisher re-uploaded the files, and KEA rejected the new copies as corrupt.
+
 ## [0.5.10] - 2026-12-22
 
 ### Changed
