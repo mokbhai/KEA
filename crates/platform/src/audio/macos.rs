@@ -20,7 +20,7 @@ use super::macos_sck::{
 };
 use super::util::{
     accumulate_frames, align_meeting_sources, choose_input_device, downmix_to_mono, rms_level,
-    DeviceChoice, FrameCounters, RingBuffer,
+    DeviceChoice, FrameCounters, RateTracker, RingBuffer,
 };
 use super::{
     AudioIo, AudioIoError, DeviceFallback, DictationState, InputDevice, MeetingState, PcmFrame,
@@ -667,13 +667,36 @@ impl StreamSpec<'_> {
     {
         let cb = Arc::clone(callback);
         let channels = self.channels;
-        let sample_rate_hz = self.sample_rate_hz;
+        let device_name = self.device.name().unwrap_or_default();
+        // The label each frame carries is the rate the stream is measured to
+        // deliver, not the rate it was opened at: see `RateTracker`.
+        let mut tracker = RateTracker::new(self.sample_rate_hz);
+        let mut origin: Option<cpal::StreamInstant> = None;
         self.device
             .build_input_stream(
                 self.config,
-                move |data: &[S], _| {
+                move |data: &[S], info: &cpal::InputCallbackInfo| {
                     let mono = downmix_to_mono(data, channels, to_f32);
-                    cb(mono, sample_rate_hz);
+                    let at = info.timestamp().capture;
+                    let since = match origin {
+                        Some(o) => at.duration_since(&o),
+                        None => {
+                            origin = Some(at);
+                            Some(std::time::Duration::ZERO)
+                        }
+                    };
+                    if let Some(since) = since {
+                        let before = tracker.label_hz();
+                        if let Some(now) = tracker.observe(since, mono.len()) {
+                            tracing::warn!(
+                                device = %device_name,
+                                opened_at_hz = before,
+                                delivering_hz = now,
+                                "audio input: the device changed sample rate mid-stream; relabelling frames"
+                            );
+                        }
+                    }
+                    cb(mono, tracker.label_hz());
                 },
                 |err| tracing::error!("audio input stream error: {err}"),
                 None,
@@ -699,6 +722,13 @@ where
     let sample_rate_hz = config.sample_rate().0;
     let channels = config.channels() as usize;
     let stream_config: cpal::StreamConfig = config.clone().into();
+    tracing::info!(
+        device = %device.name().unwrap_or_default(),
+        sample_rate_hz,
+        channels,
+        format = ?config.sample_format(),
+        "audio input: opening stream"
+    );
 
     let build = StreamSpec {
         device: &device,

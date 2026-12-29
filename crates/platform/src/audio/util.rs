@@ -383,17 +383,118 @@ pub fn accumulate_frames(frames: &[PcmFrame]) -> PcmFrame {
         };
     }
 
+    // A device can change rate mid-capture (a Bluetooth headset dropping to
+    // its call profile when a meeting app opens the mic). Concatenating frames
+    // of different rates under one label plays part of the buffer at the wrong
+    // speed, which whisper turns into fluent, unrelated text. So every frame
+    // is brought to the first frame's rate before it is appended.
     let sample_rate_hz = frames[0].sample_rate_hz;
     let total: usize = frames.iter().map(|f| f.samples.len()).sum();
     let mut samples = Vec::with_capacity(total);
     for frame in frames {
-        samples.extend_from_slice(&frame.samples);
+        if frame.sample_rate_hz == sample_rate_hz
+            || frame.sample_rate_hz == 0
+            || sample_rate_hz == 0
+        {
+            samples.extend_from_slice(&frame.samples);
+        } else {
+            samples.extend_from_slice(&resample_linear(frame, sample_rate_hz).samples);
+        }
     }
 
     PcmFrame {
         samples,
         sample_rate_hz,
     }
+}
+
+/// Rates a capture device can plausibly switch to.
+const STANDARD_RATES_HZ: [u32; 10] = [
+    8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
+];
+
+/// How long one measurement window is, in seconds of device time.
+const RATE_WINDOW_SECS: f64 = 2.0;
+
+/// Tracks the rate a capture stream *actually* delivers.
+///
+/// cpal reads the device's rate once, when the stream is built, and never
+/// again: it does not listen for `kAudioDevicePropertyNominalSampleRate`. A
+/// Bluetooth headset that a call app moves to its hands-free profile, or an app
+/// that sets the device rate, keeps the stream running at a new rate under the
+/// old label. That mislabel was the "meeting transcript is unrelated garbage
+/// after the first chunk" report: 16 kHz audio labelled 48 kHz is decoded at
+/// triple speed.
+///
+/// Counted against the callback's capture timestamps (device time), not the
+/// wall clock, so scheduling jitter does not move the estimate. A new rate is
+/// adopted only when two consecutive windows both land within 3% of the same
+/// standard rate, so a dropped buffer or a stall cannot flip the label.
+#[derive(Debug)]
+pub struct RateTracker {
+    label_hz: u32,
+    window_start: Option<std::time::Duration>,
+    window_samples: u64,
+    candidate: Option<u32>,
+}
+
+impl RateTracker {
+    pub fn new(opened_at_hz: u32) -> Self {
+        Self {
+            label_hz: opened_at_hz,
+            window_start: None,
+            window_samples: 0,
+            candidate: None,
+        }
+    }
+
+    /// The rate frames should currently be labelled with.
+    pub fn label_hz(&self) -> u32 {
+        self.label_hz
+    }
+
+    /// Records a buffer of `samples` mono samples captured at `at` (any
+    /// monotonic device clock). Returns `Some(new_rate)` when the label
+    /// changes.
+    pub fn observe(&mut self, at: std::time::Duration, samples: usize) -> Option<u32> {
+        // A capture timestamp marks a buffer's first sample, so a window runs
+        // from one buffer's start to a later buffer's start and holds every
+        // sample of the buffers in between; the closing buffer opens the next.
+        let Some(start) = self.window_start else {
+            self.window_start = Some(at);
+            self.window_samples = samples as u64;
+            return None;
+        };
+        let elapsed = at.saturating_sub(start).as_secs_f64();
+        if elapsed < RATE_WINDOW_SECS {
+            self.window_samples += samples as u64;
+            return None;
+        }
+        let measured = self.window_samples as f64 / elapsed;
+        self.window_start = Some(at);
+        self.window_samples = samples as u64;
+
+        let snapped = snap_to_standard_rate(measured);
+        match snapped {
+            Some(rate) if rate != self.label_hz => {
+                if self.candidate == Some(rate) {
+                    self.candidate = None;
+                    self.label_hz = rate;
+                    return Some(rate);
+                }
+                self.candidate = Some(rate);
+            }
+            _ => self.candidate = None,
+        }
+        None
+    }
+}
+
+fn snap_to_standard_rate(measured_hz: f64) -> Option<u32> {
+    STANDARD_RATES_HZ
+        .iter()
+        .copied()
+        .find(|&rate| ((measured_hz - rate as f64) / rate as f64).abs() < 0.03)
 }
 
 /// A fixed-size ring of the most recent mono samples.
@@ -785,6 +886,66 @@ mod tests {
         on_capture_thread.send(&tx, frame(4), "dictation");
 
         assert_eq!(counters.totals(), (0, 1));
+    }
+
+    /// Feeds `secs` of 10 ms buffers delivered at `actual_hz` from `t0`.
+    fn feed(tracker: &mut RateTracker, t0: f64, secs: f64, actual_hz: u32) -> (f64, Vec<u32>) {
+        let per_buffer = (actual_hz / 100) as usize;
+        let mut changes = Vec::new();
+        let mut t = t0;
+        while t < t0 + secs {
+            if let Some(rate) = tracker.observe(std::time::Duration::from_secs_f64(t), per_buffer) {
+                changes.push(rate);
+            }
+            t += 0.01;
+        }
+        (t, changes)
+    }
+
+    #[test]
+    fn rate_tracker_keeps_a_correct_label() {
+        let mut tracker = RateTracker::new(48_000);
+        let (_, changes) = feed(&mut tracker, 0.0, 20.0, 48_000);
+        assert!(changes.is_empty());
+        assert_eq!(tracker.label_hz(), 48_000);
+    }
+
+    #[test]
+    fn rate_tracker_follows_a_device_that_drops_to_16k() {
+        let mut tracker = RateTracker::new(48_000);
+        let (t, _) = feed(&mut tracker, 0.0, 10.0, 48_000);
+        let (_, changes) = feed(&mut tracker, t, 10.0, 16_000);
+        assert_eq!(changes, vec![16_000]);
+        assert_eq!(tracker.label_hz(), 16_000);
+    }
+
+    #[test]
+    fn rate_tracker_ignores_a_single_odd_window() {
+        let mut tracker = RateTracker::new(48_000);
+        let (t, _) = feed(&mut tracker, 0.0, 6.0, 48_000);
+        // One window's worth at a standard-looking wrong rate, then back.
+        let (t, _) = feed(&mut tracker, t, 2.05, 24_000);
+        let (_, changes) = feed(&mut tracker, t, 10.0, 48_000);
+        assert!(changes.is_empty());
+        assert_eq!(tracker.label_hz(), 48_000);
+    }
+
+    #[test]
+    fn accumulate_frames_resamples_frames_at_a_different_rate() {
+        let frames = vec![
+            PcmFrame {
+                samples: vec![0.0; 480],
+                sample_rate_hz: 48_000,
+            },
+            PcmFrame {
+                samples: vec![0.0; 160],
+                sample_rate_hz: 16_000,
+            },
+        ];
+        let out = accumulate_frames(&frames);
+        assert_eq!(out.sample_rate_hz, 48_000);
+        // 10 ms + 10 ms at 48 kHz.
+        assert_eq!(out.samples.len(), 960);
     }
 
     #[test]

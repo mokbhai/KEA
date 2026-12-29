@@ -694,8 +694,8 @@ impl ModelRegistry {
                 language: "en-US".into(),
                 url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"
                     .into(),
-                size_bytes: 482_468_385,
-                sha256: "157c157bc51155e03e37d2466522a3a737dd9c72bb25f36eb18912964161e1ad"
+                size_bytes: 482_423_982,
+                sha256: "32138e576b4f074155bb3c51f3a7c242c741948b5fce2c6e670cfbf43ccd4775"
                     .into(),
                 kind: ModelKind::Parakeet,
                 onnx_kind: None,
@@ -708,8 +708,8 @@ impl ModelRegistry {
                 language: "multilingual".into(),
                 url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2"
                     .into(),
-                size_bytes: 487_170_055,
-                sha256: "5793d0fd397c5778d2cf2126994d58e9d56b1be7c04d13c7a15bb1b4eafb16bf"
+                size_bytes: 488_140_948,
+                sha256: "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d"
                     .into(),
                 kind: ModelKind::Parakeet,
                 onnx_kind: None,
@@ -779,8 +779,8 @@ impl ModelRegistry {
                 language: "multilingual".into(),
                 url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
                     .into(),
-                size_bytes: 29_596_978,
-                sha256: "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b"
+                size_bytes: 29_596_979,
+                sha256: "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
                     .into(),
                 kind: ModelKind::Diarization,
                 onnx_kind: Some(OnnxModelKind::SpeakerEmbedding),
@@ -837,8 +837,8 @@ impl ModelRegistry {
                 language: "multilingual".into(),
                 url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2"
                     .into(),
-                size_bytes: 147_031_220,
-                sha256: "a1e94694776049035c4f2c6529f003aaece993c76aae9a78995831c3c4dcafc6"
+                size_bytes: 147_082_503,
+                sha256: "6ea79a9e7384721688b715d0fd4075a057559ca98e82b17760ead993918c777c"
                     .into(),
                 kind: ModelKind::Tts,
                 onnx_kind: Some(OnnxModelKind::TtsKokoro),
@@ -855,8 +855,8 @@ impl ModelRegistry {
                 language: "en-US".into(),
                 url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-en_US-ljspeech.tar.bz2"
                     .into(),
-                size_bytes: 76_741_121,
-                sha256: "ea75702da7456a8b1874728278a835220dc8a26f4e8bd93c83bf53dc27679845"
+                size_bytes: 76_739_781,
+                sha256: "717def62b56028ff489cbc84c769b177c861467ee79684982901a784d539260c"
                     .into(),
                 kind: ModelKind::Tts,
                 onnx_kind: Some(OnnxModelKind::TtsMatcha),
@@ -1486,7 +1486,7 @@ mod tests {
             "a bare file, not an archive"
         );
         assert!(!embedding.bundle.is_archive());
-        assert_eq!(embedding.size_bytes, 29_596_978);
+        assert_eq!(embedding.size_bytes, 29_596_979);
     }
 
     /// Every entry that shipped as a `tokens.txt`-rooted bundle must keep that
@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(voice.kind, OnnxModelKind::TtsMatcha);
         assert!(voice.url.ends_with("matcha-icefall-en_US-ljspeech.tar.bz2"));
         assert!(voice.bundle.is_archive());
-        assert_eq!(voice.size_bytes, 76_741_121);
+        assert_eq!(voice.size_bytes, 76_739_781);
 
         let vocoder = ModelRegistry::find_tts(MATCHA_VOCODER_ID).expect("vocoder entry");
         assert_eq!(vocoder.kind, OnnxModelKind::TtsVocoder);

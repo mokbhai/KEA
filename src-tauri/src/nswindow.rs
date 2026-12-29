@@ -498,6 +498,11 @@ pub unsafe fn panel_snapshot(ns_window: *mut objc2::runtime::AnyObject) -> Panel
 
 /// Positions `window` bottom-centred on the screen containing the mouse cursor
 /// (or the main screen if the cursor is outside all displays).
+///
+/// Marshals to the main thread. `setFrame:` is AppKit and its callers include
+/// `overlay::refresh_visibility`, which runs on tokio workers (rewrite
+/// progress, meeting errors): sending it from there SIGTRAPped inside
+/// `-[NSWMWindowCoordinator performTransactionUsingBlock:]`.
 #[cfg(target_os = "macos")]
 pub fn reposition_on_active_screen(
     window: &WebviewWindow,
@@ -505,19 +510,22 @@ pub fn reposition_on_active_screen(
     height: f64,
     bottom_margin: f64,
 ) {
-    use objc2::runtime::AnyObject;
+    let target = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        use objc2::runtime::AnyObject;
 
-    let Ok(ptr) = window.ns_window() else {
-        return;
-    };
-    if ptr.is_null() {
-        return;
-    }
-    let ns_window = ptr as *mut AnyObject;
+        let Ok(ptr) = target.ns_window() else {
+            return;
+        };
+        if ptr.is_null() {
+            return;
+        }
+        let ns_window = ptr as *mut AnyObject;
 
-    unsafe {
-        reposition_ns_window_on_active_screen(ns_window, width, height, bottom_margin);
-    }
+        unsafe {
+            reposition_ns_window_on_active_screen(ns_window, width, height, bottom_margin);
+        }
+    });
 }
 
 /// Finds the monitor that contains the user's mouse cursor, falling back to
