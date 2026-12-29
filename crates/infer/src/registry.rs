@@ -428,6 +428,23 @@ static VOICE_TABLES: &[VoiceTable] = &[
             ("expr-voice-5-f", "en-US"),
         ],
     },
+    // v0.8 holds the same eight speakers as v0.2 in the same order: measured
+    // by synthesizing every sid in both bundles, where each even sid is the
+    // lower-pitched of its pair in both (male/female, as the names say) and
+    // the pitch ranking of the eight agrees between versions.
+    VoiceTable {
+        model_id: "kitten-nano-en-v0.8",
+        speakers: &[
+            ("expr-voice-2-m", "en-US"),
+            ("expr-voice-2-f", "en-US"),
+            ("expr-voice-3-m", "en-US"),
+            ("expr-voice-3-f", "en-US"),
+            ("expr-voice-4-m", "en-US"),
+            ("expr-voice-4-f", "en-US"),
+            ("expr-voice-5-m", "en-US"),
+            ("expr-voice-5-f", "en-US"),
+        ],
+    },
     // kokoro-multi-lang-v1.1 ships 100+ speakers and no published sid order
     // that could be checked without the bundle in hand. Guessing it would
     // hand the user a different voice than the one they picked, which is
@@ -702,6 +719,24 @@ impl ModelRegistry {
                 bundle: OnnxBundleShape::TokensBundle,
                 deprecated: false,
             },
+            // A post-training of v3 (Moondream, CC-BY-4.0): same 25 languages,
+            // same size and bundle shape, fewer errors on meeting audio (AMI
+            // 9.77 against 10.86 WER on its model card). It replaces v3, which
+            // stays resolvable for anyone who already has it.
+            ModelEntry {
+                id: "parakeet-tdt-0.6b-ultra".into(),
+                display_name: "Parakeet TDT Ultra (25 languages)".into(),
+                language: "multilingual".into(),
+                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8.tar.bz2"
+                    .into(),
+                size_bytes: 487_805_035,
+                sha256: "daf0c8a415d98707b4d0815387d9fce02449725710f7447062578a5dd823d50b"
+                    .into(),
+                kind: ModelKind::Parakeet,
+                onnx_kind: None,
+                bundle: OnnxBundleShape::TokensBundle,
+                deprecated: false,
+            },
             ModelEntry {
                 id: "parakeet-tdt-0.6b-v3".into(),
                 display_name: "Parakeet TDT v3 (25 languages)".into(),
@@ -714,7 +749,7 @@ impl ModelRegistry {
                 kind: ModelKind::Parakeet,
                 onnx_kind: None,
                 bundle: OnnxBundleShape::TokensBundle,
-                deprecated: false,
+                deprecated: true,
             },
         ]
     }
@@ -801,6 +836,22 @@ impl ModelRegistry {
             // new user should have to make. The Piper voices below stay for
             // anyone already bound to one.
             ModelEntry {
+                id: "kitten-nano-en-v0.8".into(),
+                display_name: "Kitten Nano v0.8 (US English)".into(),
+                language: "en-US".into(),
+                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_8-int8.tar.bz2"
+                    .into(),
+                size_bytes: 31_220_690,
+                sha256: "6fa5be852612ce761094ba74ee6123b4fc4acfefa79bf64dc63acae4a83af2fd"
+                    .into(),
+                kind: ModelKind::Tts,
+                onnx_kind: Some(OnnxModelKind::TtsKitten),
+                bundle: OnnxBundleShape::TokensBundle,
+                deprecated: false,
+            },
+            // Replaced by v0.8: same voices, about 15% faster to synthesize
+            // here. Kept resolvable for whoever has it installed or bound.
+            ModelEntry {
                 id: "kitten-nano-en-v0.2".into(),
                 display_name: "Kitten Nano v0.2 (US English)".into(),
                 language: "en-US".into(),
@@ -812,7 +863,7 @@ impl ModelRegistry {
                 kind: ModelKind::Tts,
                 onnx_kind: Some(OnnxModelKind::TtsKitten),
                 bundle: OnnxBundleShape::TokensBundle,
-                deprecated: false,
+                deprecated: true,
             },
             // The int8 builds, not the fp32 ones: 103 MB against 320 MB and
             // 147 MB against 365 MB, for a voice difference nobody reports
@@ -1117,11 +1168,16 @@ mod tests {
             .collect();
         assert!(!offered.contains(&"ggml-medium.en".to_string()));
         assert!(offered.contains(&"ggml-large-v3-turbo-q5_0".to_string()));
-        // Nothing else is retired, in any family.
+        // Nothing else is retired, in any family, beyond the one row each
+        // that a newer model of the same family replaced (Parakeet v3 by
+        // Ultra, Kitten v0.2 by v0.8).
         for kind in ALL_KINDS {
             assert_eq!(
                 ModelRegistry::catalog(kind).len() - ModelRegistry::offered(kind).len(),
-                usize::from(kind == ModelKind::Whisper),
+                usize::from(matches!(
+                    kind,
+                    ModelKind::Whisper | ModelKind::Parakeet | ModelKind::Tts
+                )),
                 "unexpected retirement in the {kind} catalog"
             );
         }
@@ -1249,11 +1305,11 @@ mod tests {
     #[test]
     fn tts_catalog_entries_are_valid() {
         let models = ModelRegistry::tts_catalog();
-        assert_eq!(models.len(), 16);
+        assert_eq!(models.len(), 17);
         // The sherpa-tts engine falls back to the first entry it finds
         // installed, so the head of this list is the default voice a fresh
         // install gets — 26 MB rather than 67 MB, and a better voice.
-        assert_eq!(models[0].id, "kitten-nano-en-v0.2");
+        assert_eq!(models[0].id, "kitten-nano-en-v0.8");
         for entry in &models {
             // Per-entry kind, not a constant: the TTS family now holds four
             // bundle shapes plus a vocoder, and asserting a constant here is
@@ -1305,6 +1361,24 @@ mod tests {
         assert_eq!(
             ModelRegistry::voice_sid("kokoro-en-v0.19", Some("bm_lewis")),
             10
+        );
+    }
+
+    /// v0.8 replaced v0.2 as the recommended voice, so a user who picked a
+    /// Kitten speaker keeps the same name on the same sid. See the measurement
+    /// note on the v0.8 table.
+    #[test]
+    fn kitten_v0_8_offers_the_v0_2_speakers() {
+        let old = ModelRegistry::voices("kitten-nano-en-v0.2");
+        let new = ModelRegistry::voices("kitten-nano-en-v0.8");
+        assert_eq!(new.len(), 8);
+        assert_eq!(
+            old.iter()
+                .map(|v| (v.sid, v.name.clone()))
+                .collect::<Vec<_>>(),
+            new.iter()
+                .map(|v| (v.sid, v.name.clone()))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1551,10 +1625,11 @@ mod tests {
             .collect();
         assert!(!voices.contains(&MATCHA_VOCODER_ID.to_string()));
         assert!(voices.contains(&"matcha-icefall-en-us-ljspeech".to_string()));
-        assert_eq!(voices.len(), ModelRegistry::tts_catalog().len() - 1);
+        // The vocoder, and the retired Kitten v0.2.
+        assert_eq!(voices.len(), ModelRegistry::tts_catalog().len() - 2);
         // The head of the voice list is still the recommended download, which
         // is what the engine falls back to.
-        assert_eq!(voices[0], "kitten-nano-en-v0.2");
+        assert_eq!(voices[0], "kitten-nano-en-v0.8");
 
         for entry in ModelRegistry::tts_voices() {
             assert!(entry.kind.is_voice(), "{} is not a voice", entry.id);

@@ -394,14 +394,14 @@ mod tests {
         );
 
         // Once the recommended voice is there, it is the one that is used.
-        install(&storage, "kitten-nano-en-v0.2");
+        install(&storage, "kitten-nano-en-v0.8");
         engine
             .synthesize("hello", TtsOpts::default())
             .await
             .unwrap();
         assert_eq!(
             inference.seen.lock().unwrap().last().unwrap().0.model_dir,
-            storage.onnx_dir_for("kitten-nano-en-v0.2")
+            storage.onnx_dir_for("kitten-nano-en-v0.8")
         );
     }
 
@@ -490,16 +490,16 @@ mod tests {
             .synthesize("hello", TtsOpts::default())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("kitten-nano-en-v0.2"), "{err}");
+        assert!(err.to_string().contains("kitten-nano-en-v0.8"), "{err}");
 
-        install(&storage, "kitten-nano-en-v0.2");
+        install(&storage, "kitten-nano-en-v0.8");
         engine
             .synthesize("hello", TtsOpts::default())
             .await
             .unwrap();
         assert_eq!(
             inference.seen.lock().unwrap().last().unwrap().0.model_dir,
-            storage.onnx_dir_for("kitten-nano-en-v0.2")
+            storage.onnx_dir_for("kitten-nano-en-v0.8")
         );
     }
 }
