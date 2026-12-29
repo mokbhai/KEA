@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and the project follows Semantic Versioning.
 
+## [0.5.12] - 2026-12-29
+
+### Added
+
+- Parakeet TDT Ultra (25 languages): a further-trained Parakeet v3 that makes fewer mistakes on meeting audio, at the same size and in the same languages.
+- Kitten Nano v0.8 (US English): the new default voice, 31 MB and faster than v0.2, with the same eight voices under the same names.
+
+### Changed
+
+- Parakeet TDT v3 and Kitten Nano v0.2 are no longer offered for download, because Ultra and v0.8 replace them. Copies you already downloaded keep working and can still be removed.
+
 ## [0.5.11] - 2026-12-29
 
 ### Fixed
